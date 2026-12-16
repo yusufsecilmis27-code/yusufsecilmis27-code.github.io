@@ -122,7 +122,7 @@ async function token() {
 }
 
 async function api(path, { method = 'GET', body, headers = {}, raw = false, anon = false } = {}) {
-  const h = { ...headers };
+  const h = { 'x-device-id': deviceId(), ...headers };
   if (!anon) h.Authorization = 'Bearer ' + (await token());
   if (body !== undefined && !(body instanceof Blob)) { h['Content-Type'] = 'application/json'; body = JSON.stringify(body); }
   const res = await http(S.firm.url + path, { method, headers: h, body }, S.firm.key);
@@ -163,7 +163,7 @@ function saveSession(t) {
 
 function signOutLocal() {
   S.sess = null; S.me = null; S.products = null; S.names = null; S.whs = [];
-  LS.set('sess', null);
+  LS.set('sess', null); LS.set('reg', null);
 }
 
 async function signOut() {
@@ -379,10 +379,17 @@ async function handleOAuthReturn() {
   return null;
 }
 
-// Oturum açıkken profil, firma rengi ve depoları yükler
+// Oturum açıkken: cihaz kaydı (konumla) → cihaz onayı → profil, firma rengi ve depolar
 async function start() {
   $app.innerHTML = '<div class="spin"></div>';
   try {
+    const reg = LS.get('reg');
+    if (!reg || reg.uid !== S.sess.user_id || reg.dev !== deviceId()) return locationView();
+    // Sunucuda 0016 yoksa (eski sunucu) cihaz denetimi atlanır
+    const ds = await rpc('my_device_status', { p_device_id: deviceId() }).catch((e) => { if (e.status === 404) return 'approved'; throw e; });
+    if (ds === 'unknown') { LS.set('reg', null); return locationView(); }
+    if (ds === 'pending') return devicePendingView();
+    if (ds === 'rejected') { await signOut(); return loginView({ error: 'Bu cihazın girişi firma yöneticisi tarafından engellendi.' }); }
     const rows = await api(`/rest/v1/profiles?select=*&id=eq.${S.sess.user_id}`);
     const me = rows?.[0];
     const info = !me ? 'Hesabınız bu firmada bulunamadı. Firma yöneticinize başvurun.'
@@ -400,6 +407,172 @@ async function start() {
     if (err.code === 'session_expired') return loginView({ error: err.message });
     $app.innerHTML = `<div class="center"><div><p class="err">${esc(err.message)}</p><button class="btn" onclick="location.reload()">Yeniden dene</button></div></div>`;
   }
+}
+
+// ------------------------------------------------------------------ Konum (girişte, yalnızca düğmeyle)
+// Yalnızca "kullanırken": konum bir kez alınır, arka planda izlenmez.
+// Önce yüksek doğruluk (GPS/Wi-Fi), olmazsa düşük doğruluk. Koordinatlar sunucuda ~100 m'ye yuvarlanır.
+const ACC_OK = 100, ACC_BAD = 1000;
+const geoOnce = (opts) => new Promise((ok, fail) => navigator.geolocation.getCurrentPosition(ok, fail, opts));
+async function getLocation(onStage) {
+  if (!('geolocation' in navigator) || !window.isSecureContext) throw { code: 'unsupported' };
+  try {
+    onStage('Konum alınıyor (yüksek doğruluk)…');
+    return await geoOnce({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+  } catch (e) {
+    if (e.code === 1) throw e; // izin reddedildi: yeniden denemenin anlamı yok
+    onStage('Konum alınamadı, düşük doğrulukla yeniden deneniyor…');
+    return await geoOnce({ enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 });
+  }
+}
+
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  const os = /Android/.test(ua) ? 'Android' : isIOS() ? (/iPad/.test(ua) ? 'iPad' : 'iPhone') : /Windows/.test(ua) ? 'Windows' : /Mac/.test(ua) ? 'Mac' : 'Diğer';
+  const br = /Edg\//.test(ua) ? 'Edge' : /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /CriOS|Chrome\//.test(ua) ? 'Chrome' : /FxiOS|Firefox/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : 'Tarayıcı';
+  return `${os} · ${br}`;
+}
+
+const KVKK_NOTE = `<p class="muted small" style="margin:14px 0 0"><b>Aydınlatma:</b> Konumunuz (yaklaşık 100 m'ye yuvarlanarak) veya elle seçtiğiniz yer,
+  IP adresiniz, cihaz türünüz ve giriş zamanı, hesap güvenliği ve yetkisiz girişleri önlemek amacıyla firmanızın sunucusuna kaydedilir.
+  Kayıtları yalnızca firma yöneticisi görür ve 180 gün sonra silinir. Konum yalnızca bu düğmeye bastığınızda bir kez alınır; arka planda izlenmez.
+  KVKK kapsamındaki haklarınız için firma yöneticinize başvurabilirsiniz. Ayrıntılar: <a href="../gizlilik.html" target="_blank" rel="noopener">Gizlilik Politikası</a>.</p>`;
+
+function locationShell(body) {
+  $app.innerHTML = `<div class="login">
+    <div class="login-top" style="padding-bottom:22px"><img src="img/simge-192.png" alt=""><h1 style="font-size:22px">Giriş konumu</h1><p>${esc(S.firm?.name || '')}</p></div>
+    <div class="login-body">${body}</div></div>`;
+}
+
+function locationView(state = { step: 'intro' }) {
+  const st = state.step;
+  const manualBtn = '<button class="btn ghost" id="lm" type="button" style="margin-top:10px">Bulunduğum yeri elle seç</button>';
+  const retryBtn = '<button class="btn" id="lr" type="button">Yeniden dene</button>';
+  const cancel = '<button class="btn ghost" id="lc" type="button" style="margin-top:10px">Vazgeç ve çıkış yap</button>';
+  let body = '';
+  if (st === 'intro') {
+    body = `${state.error ? `<div class="err">${esc(state.error)}</div>` : ''}
+      <div class="card"><b>Konumunuz neden isteniyor?</b>
+        <p style="margin:8px 0 0">Hesabınızın güvenliği için girişin nereden yapıldığı kaydedilir. Telefon size izin soracak;
+        lütfen <b>"Uygulamayı kullanırken"</b> ya da <b>"İzin ver"</b> seçin. İstemezseniz bulunduğunuz yeri elle de seçebilirsiniz.</p>
+        ${KVKK_NOTE}</div>
+      <button class="btn" id="lg" type="button">📍 Konumumu paylaş</button>${manualBtn}${cancel}`;
+  } else if (st === 'busy') {
+    body = `<div class="card" style="text-align:center"><div class="spin" style="margin:10px auto 14px"></div>${esc(state.text || 'Konum alınıyor…')}</div>`;
+  } else if (st === 'weak') {
+    const bad = state.acc > ACC_BAD;
+    body = `<div class="note">${bad ? `Konum çok belirsiz (yaklaşık ±${fmtN(Math.round(state.acc))} m).` : `Konum yaklaşık (±${fmtN(Math.round(state.acc))} m).`}
+        ${bad ? 'Açık alanda veya Wi-Fi açıkken yeniden deneyin ya da yeri elle seçin.' : 'Daha doğru konum için yeniden deneyebilirsiniz.'}</div>
+      <button class="btn" id="lok" type="button">Bu konumla devam et</button>
+      <button class="btn ghost" id="lr" type="button" style="margin-top:10px">Yeniden dene</button>${manualBtn}`;
+  } else if (st === 'denied') {
+    const steps = isIOS()
+      ? `<li>iPhone <b>Ayarlar → Gizlilik ve Güvenlik → Konum Servisleri</b> açık olsun.</li>
+         <li>Aynı yerde <b>Safari Web Siteleri</b> → <b>"Uygulamayı Kullanırken"</b> seçin.</li>
+         <li>Safari'de adres çubuğundaki <b>ᴀA</b> → <b>Web Sitesi Ayarları → Konum → İzin Ver</b>.</li>`
+      : `<li>Adres çubuğundaki <b>kilit / ⓘ</b> simgesine dokunun → <b>İzinler → Konum → İzin ver</b>.</li>
+         <li>Ana ekrandan açtıysanız: telefon <b>Ayarlar → Uygulamalar → Chrome → İzinler → Konum → "Yalnızca uygulama kullanılırken"</b>.</li>`;
+    body = `<div class="err">Konum izni verilmedi.</div>
+      <div class="card"><b>İzni açmak için</b> (web sayfası telefon ayarlarını kendisi açamaz):<ol style="margin:8px 0 0;padding-left:20px">${steps}</ol>
+      <p class="muted small" style="margin:8px 0 0">İzni açtıktan sonra "Yeniden dene"ye basın.</p></div>
+      ${retryBtn}${manualBtn}${cancel}`;
+  } else if (st === 'off') {
+    body = `<div class="err">Konum alınamadı: telefonda konum kapalı olabilir.</div>
+      <div class="card">${isIOS() ? '<b>Ayarlar → Gizlilik ve Güvenlik → Konum Servisleri</b>' : 'Bildirim panelinden <b>Konum</b>'}'u açıp yeniden deneyin.</div>
+      ${retryBtn}${manualBtn}${cancel}`;
+  } else if (st === 'timeout') {
+    body = `<div class="err">Konum zamanında alınamadı (zaman aşımı).</div>
+      <div class="card">Açık alana çıkmayı veya Wi-Fi'ı açmayı deneyin. İsterseniz yeri elle seçin.</div>${retryBtn}${manualBtn}${cancel}`;
+  } else if (st === 'unsupported') {
+    body = `<div class="note">Bu tarayıcı konum paylaşmayı desteklemiyor. Bulunduğunuz yeri elle seçin.</div>${manualBtn}${cancel}`;
+  } else if (st === 'manual') {
+    body = `${state.error ? `<div class="err">${esc(state.error)}</div>` : ''}
+      <label class="f"><span>Şu an neredesiniz?</span><select class="i" id="mw">
+        ${(state.whs || []).map((w) => `<option value="${esc(w.name)}">${esc(w.name)}</option>`).join('')}
+        <option value="">Diğer (yazın)</option></select></label>
+      <label class="f ${state.whs?.length ? 'hidden' : ''}" id="mol"><span>Yer</span><input class="i" id="mo" maxlength="100" placeholder="Örn. Müşteri ziyareti, Bursa"></label>
+      <button class="btn" id="msave" type="button">Bu yerle devam et</button>
+      <button class="btn ghost" id="lback" type="button" style="margin-top:10px">Geri, konumu paylaşayım</button>
+      <p class="muted small">Elle seçilen yer "elle seçildi" olarak kaydedilir.</p>`;
+  }
+  locationShell(body);
+
+  const $ = (id) => document.getElementById(id);
+  $('lg')?.addEventListener('click', share);
+  $('lr')?.addEventListener('click', share);
+  $('lm')?.addEventListener('click', manual);
+  $('lback')?.addEventListener('click', () => locationView());
+  $('lc')?.addEventListener('click', async () => { await signOut(); });
+  $('lok')?.addEventListener('click', () => finish({ src: 'gps', pos: state.pos }));
+  if ($('mw')) {
+    const sync = () => $('mol').classList.toggle('hidden', $('mw').value !== '');
+    $('mw').onchange = sync; sync();
+    $('msave').onclick = () => {
+      const note = ($('mw').value || $('mo').value).trim();
+      if (!note) return locationView({ ...state, error: 'Bulunduğunuz yeri seçin veya yazın.' });
+      finish({ src: 'manual', note });
+    };
+  }
+
+  async function share() {
+    try {
+      const pos = await getLocation((text) => locationView({ step: 'busy', text }));
+      const acc = pos.coords.accuracy;
+      if (acc > ACC_OK) return locationView({ step: 'weak', acc, pos });
+      finish({ src: 'gps', pos });
+    } catch (e) {
+      locationView({ step: e.code === 1 ? 'denied' : e.code === 2 ? 'off' : e.code === 3 ? 'timeout' : 'unsupported' });
+    }
+  }
+  async function manual() {
+    locationView({ step: 'busy', text: 'Depolar yükleniyor…' });
+    let whs = [];
+    try { whs = (await rpc('list_signup_warehouses')) || []; } catch { /* yalnızca "Diğer" */ }
+    locationView({ step: 'manual', whs });
+  }
+}
+
+// Konum hazır: girişi sunucuya kaydeder ve sonuca göre yönlendirir
+async function finish({ src, pos, note }) {
+  locationShell('<div class="spin"></div>');
+  try {
+    const r = await rpc('register_login', {
+      p_device_id: deviceId(), p_label: deviceLabel(), p_platform: 'web',
+      p_lat: src === 'gps' ? pos.coords.latitude : null, p_lon: src === 'gps' ? pos.coords.longitude : null,
+      p_accuracy_m: src === 'gps' ? pos.coords.accuracy : null, p_location_source: src, p_location_note: src === 'manual' ? note : null,
+    });
+    const res = r?.result;
+    if (res === 'pending_approval') { await signOut(); return loginView({ info: 'Hesabınız firma yöneticisinin onayını bekliyor. Onaylandıktan sonra giriş yapabilirsiniz.' }); }
+    if (res === 'inactive') { await signOut(); return loginView({ info: 'Hesabınız devre dışı veya bu firmada bulunamadı. Firma yöneticinize başvurun.' }); }
+    if (res === 'device_rejected') { await signOut(); return loginView({ error: 'Bu cihazın girişi firma yöneticisi tarafından engellendi.' }); }
+    LS.set('reg', { uid: S.sess.user_id, dev: deviceId() });
+    if (res === 'device_pending') return devicePendingView();
+    start();
+  } catch (err) {
+    if (err.code === 'session_expired') return loginView({ error: err.message });
+    if (err.status === 404) { LS.set('reg', { uid: S.sess.user_id, dev: deviceId() }); return start(); } // eski sunucu
+    locationView({ step: 'intro', error: err.message });
+  }
+}
+
+function devicePendingView(msg) {
+  locationShell(`
+    ${msg ? `<div class="note">${esc(msg)}</div>` : ''}
+    <div class="card"><b>Bu cihaz onay bekliyor</b>
+      <p style="margin:8px 0 0">Bu telefondan ilk kez giriş yapıldı. Firma yöneticiniz cihazı onaylayınca uygulamayı kullanabilirsiniz.</p>
+      <dl class="kv" style="margin-top:12px"><dt>Cihaz</dt><dd>${esc(deviceLabel())}</dd><dt>Cihaz kodu</dt><dd>${esc(deviceId().slice(0, 6).toUpperCase())}</dd></dl></div>
+    <button class="btn" id="dr" type="button">Onaylandı mı? Yeniden dene</button>
+    <button class="btn ghost" id="dc" type="button" style="margin-top:10px">Çıkış yap</button>`);
+  document.getElementById('dc').onclick = signOut;
+  document.getElementById('dr').onclick = async () => {
+    try {
+      const ds = await rpc('my_device_status', { p_device_id: deviceId() });
+      if (ds === 'approved') return start();
+      if (ds === 'rejected') { await signOut(); return loginView({ error: 'Bu cihazın girişi firma yöneticisi tarafından engellendi.' }); }
+      devicePendingView('Henüz onaylanmadı.');
+    } catch (err) { devicePendingView(err.message); }
+  };
 }
 
 // ------------------------------------------------------------------ Kabuk ve yönlendirme
@@ -422,10 +595,10 @@ function shell(title, body, { back } = {}) {
     <main class="page">${body}</main>
     <nav class="bottom">${navItems().map(([h, ic, l]) => {
       const on = h === '#/' ? hash === '#/' || hash === '#'
-        : h === '#/islem' ? /^#\/(islem|giris|cikis|duzeltme)/.test(hash)
+        : h === '#/islem' ? /^#\/(islem|giris|cikis|duzeltme)(\/|$)/.test(hash)
         : h === '#/urunler' ? /^#\/(urunler|urun)/.test(hash)
         : h === '#/hareketler' ? /^#\/hareket/.test(hash)
-        : h === '#/daha' ? /^#\/(daha|rapor|kullanicilar|hesap)/.test(hash) && isMgr()
+        : h === '#/daha' ? /^#\/(daha|rapor|kullanicilar|hesap|cihazlar|giris-kayitlari|guvenlik)/.test(hash) && isMgr()
         : hash.startsWith(h);
       return `<a href="${h}" class="${on ? 'on' : ''}">${ICON[ic]}<span>${l}</span></a>`;
     }).join('')}</nav>`;
@@ -451,10 +624,11 @@ async function render() {
     urunler: productsView, urun: () => productView(arg), 'urun-yeni': () => productForm(null), 'urun-duzenle': () => productForm(arg),
     hareketler: movementsView, hareket: () => movementView(arg),
     rapor: reportView, kullanicilar: usersView,
+    'giris-kayitlari': () => loginsView(arg), cihazlar: () => devicesView(arg), guvenlik: securityView,
   }[r];
   // Yetkisiz rotalar ana ekrana döner (sunucu zaten reddeder; bu yalnızca arayüz düzeni)
   const mgrOnly = ['', 'islem', 'duzeltme', 'urunler', 'urun', 'urun-yeni', 'urun-duzenle', 'hareketler', 'hareket', 'rapor', 'daha'];
-  if (!go || (!isMgr() && mgrOnly.includes(r) && r !== '') || (r === 'kullanicilar' && !isAdmin())) {
+  if (!go || (!isMgr() && mgrOnly.includes(r) && r !== '') || (['kullanicilar', 'giris-kayitlari', 'cihazlar', 'guvenlik'].includes(r) && !isAdmin())) {
     location.hash = isMgr() ? '#/' : '#/giris'; return;
   }
   window.scrollTo(0, 0);
@@ -1099,7 +1273,10 @@ function moreView() {
   shell('Diğer', `
     <div class="list more">
       <a href="#/rapor">${ICON.chart}<span>Raporlar</span></a>
-      ${isAdmin() ? `<a href="#/kullanicilar">${ICON.users}<span>Kullanıcılar</span></a>` : ''}
+      ${isAdmin() ? `<a href="#/kullanicilar">${ICON.users}<span>Kullanıcılar</span></a>
+        <a href="#/cihazlar">${ICON.box}<span>Cihazlar</span></a>
+        <a href="#/giris-kayitlari">${ICON.list}<span>Giriş kayıtları</span></a>
+        <a href="#/guvenlik">${ICON.user}<span>Güvenlik ayarları</span></a>` : ''}
       <a href="#/hesap">${ICON.user}<span>Hesabım</span></a>
     </div>`);
 }
@@ -1122,10 +1299,13 @@ function accountView() {
 // ------------------------------------------------------------------ Kullanıcılar (firma yöneticisi)
 async function usersView() {
   loading('Kullanıcılar', { back: true });
-  const [users] = await Promise.all([paged('/rest/v1/profiles?select=*&order=full_name.asc'), loadWarehouses()]);
+  const [users, devs] = await Promise.all([paged('/rest/v1/profiles?select=*&order=full_name.asc'),
+    rpc('admin_list_devices', { p_user_id: null }).catch(() => []), loadWarehouses()]);
+  const pendDev = (devs || []).filter((d) => d.status === 'pending').length;
   const whName = (id) => S.whs.find((w) => w.id === id)?.name || '—';
   users.sort((a, b) => (!a.approved_at === !b.approved_at ? 0 : a.approved_at ? 1 : -1));
   shell('Kullanıcılar', `
+    ${pendDev ? `<a class="note" href="#/cihazlar" style="display:block;text-decoration:none">📱 ${pendDev} cihaz onayınızı bekliyor. Görmek için dokunun.</a>` : ''}
     <button class="btn" id="add" style="margin-bottom:12px">+ Kullanıcı ekle</button>
     <div class="list">${users.map((u) => {
       const st = !u.approved_at ? '<span class="badge adj">Onay bekliyor</span>' : u.is_active ? '<span class="badge in">Aktif</span>' : '<span class="badge off">Devre dışı</span>';
@@ -1160,6 +1340,7 @@ function userSheet(u) {
       <div class="actions"><button class="btn in" id="ok">Onayla</button><button class="btn out" id="no">Reddet</button></div>` : `
       <label class="f"><span>Ad soyad</span><input class="i" id="un" value="${esc(u.full_name)}" maxlength="120"></label>
       <button class="btn ghost" id="sn" style="margin:-4px 0 16px">Adı kaydet</button>
+      <div class="actions" style="margin:-4px 0 16px"><a class="btn ghost sm" href="#/cihazlar/${u.id}">Cihazları</a><a class="btn ghost sm" href="#/giris-kayitlari/${u.id}">Girişleri</a></div>
       ${self ? '<p class="muted small">Kendi yetkinizi ve durumunuzu buradan değiştiremezsiniz.</p>' : `
         <label class="f"><span>Yetki</span><select class="i" id="ur">${roleOptions(u.role)}</select></label>
         <label class="f" id="uwl"><span>Depo</span><select class="i" id="uw">${whOptions(u.warehouse_id)}</select></label>
@@ -1179,6 +1360,7 @@ function userSheet(u) {
     <button class="btn" id="cr">Kullanıcıyı oluştur</button>
     <p class="muted small">Kişi bu e-posta ve geçici parolayla giriş yapar. İsterse aynı e-postayla Google ile de girebilir.</p>`);
   const $ = (id) => bg.querySelector('#' + id);
+  bg.querySelectorAll('a[href^="#/"]').forEach((a) => a.addEventListener('click', () => bg.remove()));
   const msg = (text, ok) => { $('um').innerHTML = `<div class="${ok ? 'ok' : 'err'}">${esc(text)}</div>`; bg.querySelector('.sheet').scrollTop = 0; };
   const syncWh = () => { if ($('ur') && $('uwl')) $('uwl').classList.toggle('hidden', $('ur').value === 'admin'); };
   $('ur')?.addEventListener('change', syncWh); syncWh();
@@ -1208,6 +1390,87 @@ function userSheet(u) {
     method: 'POST',
     body: { email: $('ue').value.trim(), full_name: $('un').value.trim(), password: $('np').value, role: $('ur').value, warehouse_id: $('ur').value === 'admin' ? null : $('uw').value },
   }), 'Kullanıcı oluşturuldu.');
+}
+
+// ------------------------------------------------------------------ Güvenlik (firma yöneticisi)
+const RESULT = { ok: ['Girdi', 'in'], device_pending: ['Cihaz onay bekliyor', 'adj'], device_rejected: ['Cihaz engelli', 'out'],
+  inactive: ['Hesap pasif', 'off'], pending_approval: ['Hesap onay bekliyor', 'adj'] };
+const DEV_STATUS = { approved: ['Onaylı', 'in'], pending: ['Onay bekliyor', 'adj'], rejected: ['Engelli', 'out'] };
+const mapLink = (e) => `https://www.openstreetmap.org/?mlat=${e.lat}&mlon=${e.lon}#map=16/${e.lat}/${e.lon}`;
+function placeText(e) {
+  if (e.location_source === 'gps') return `📍 ${e.lat}, ${e.lon}${e.accuracy_m != null ? ` (±${fmtN(e.accuracy_m)} m${e.accuracy_m > ACC_BAD ? ', çok belirsiz' : e.accuracy_m > ACC_OK ? ', yaklaşık' : ''})` : ''}`;
+  if (e.location_source === 'manual') return `✍ Elle: ${e.location_note}`;
+  return 'Konum yok';
+}
+
+async function loginsView(userId) {
+  loading('Giriş kayıtları', { back: true });
+  const rows = (await rpc('admin_list_login_events', { p_user_id: userId || null, p_limit: 300 })) || [];
+  shell('Giriş kayıtları', `
+    ${userId && rows[0] ? `<div class="hello"><b>${esc(rows[0].full_name)}</b><div class="muted small">Yalnızca bu kişinin girişleri</div></div>` : ''}
+    <div class="list">${rows.length ? rows.map((e) => {
+      const [rt, rc] = RESULT[e.result] || [e.result, 'off'];
+      return `<div class="item" style="align-items:flex-start"><div class="m">
+        <b>${esc(e.full_name)} <span class="badge ${rc}">${esc(rt)}</span></b>
+        <small>${fmtT(e.created_at)} · ${esc(e.label || '')}${e.platform === 'windows' ? '' : ''}</small>
+        <small>IP: ${esc(e.ip || '—')}</small>
+        <small>${e.location_source === 'gps' ? `<a href="${mapLink(e)}" target="_blank" rel="noopener">${esc(placeText(e))}</a>` : esc(placeText(e))}</small>
+      </div></div>`;
+    }).join('') : '<div class="item muted">Henüz giriş kaydı yok.</div>'}</div>
+    <p class="muted small">Son 300 giriş. Kayıtlar 180 gün saklanır. Harita bağlantısı yalnızca siz tıklarsanız OpenStreetMap'te açılır.</p>`, { back: true });
+}
+
+async function devicesView(userId) {
+  loading('Cihazlar', { back: true });
+  const rows = (await rpc('admin_list_devices', { p_user_id: userId || null })) || [];
+  shell('Cihazlar', `
+    <div class="list">${rows.length ? rows.map((d) => {
+      const [st, sc] = DEV_STATUS[d.status] || [d.status, 'off'];
+      return `<div class="item" style="align-items:flex-start;flex-wrap:wrap"><div class="m">
+          <b>${esc(d.full_name)} <span class="badge ${sc}">${st}</span></b>
+          <small>${d.platform === 'windows' ? '💻' : '📱'} ${esc(d.label || 'Cihaz')} · kod ${esc(d.device_id.slice(0, 6).toUpperCase())}</small>
+          <small>İlk: ${fmtT(d.first_seen_at)} · Son: ${fmtT(d.last_seen_at)}</small>${d.last_ip ? `<small>Son IP: ${esc(d.last_ip)}</small>` : ''}</div>
+        <div class="actions" style="width:100%;margin-top:6px">
+          ${d.status !== 'approved' ? `<button class="btn in sm" data-dev="${d.id}" data-st="approved">Onayla</button>` : ''}
+          ${d.status !== 'rejected' ? `<button class="btn out sm" data-dev="${d.id}" data-st="rejected">Engelle</button>` : ''}
+          <button class="btn ghost sm" data-dev="${d.id}" data-st="removed">Kaldır</button>
+        </div></div>`;
+    }).join('') : '<div class="item muted">Kayıtlı cihaz yok.</div>'}</div>
+    <p class="muted small">"Kaldır": cihaz listeden silinir; o cihazdan yeniden girilirse yeni cihaz sayılır. Kaybolan telefonu "Engelle" ile kapatın.</p>`, { back: true });
+  $app.querySelectorAll('[data-dev]').forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await rpc('admin_set_device_status', { p_device: b.dataset.dev, p_status: b.dataset.st });
+      toast({ approved: 'Cihaz onaylandı.', rejected: 'Cihaz engellendi.', removed: 'Cihaz kaldırıldı.' }[b.dataset.st]);
+      devicesView(userId);
+    } catch (err) { toast(err.message); b.disabled = false; }
+  });
+}
+
+async function securityView() {
+  loading('Güvenlik', { back: true });
+  const s = (await api('/rest/v1/firm_settings?select=device_approval,location_required&limit=1'))?.[0] || {};
+  shell('Güvenlik', `
+    <div id="sm"></div>
+    <div class="card">
+      <label style="display:flex;gap:12px;align-items:flex-start"><input type="checkbox" id="da" ${s.device_approval ? 'checked' : ''} style="width:22px;height:22px;flex:none;margin-top:2px">
+        <span><b>Yeni cihaz onayı</b><br><span class="muted small">Açıkken bir kişi yeni bir telefon veya bilgisayardan ilk kez girdiğinde, siz onaylayana kadar hiçbir veriyi göremez.
+        Şu an kullanılan cihazlar onaylı sayılır. Sizin cihazlarınız her zaman onaylıdır.<br>
+        <b>Dikkat:</b> Açmadan önce herkesin masaüstü programını 1.3.0 sürümüne güncellediğinden emin olun; eski sürüm onay açıkken giriş yapamaz.</span></span></label>
+    </div>
+    <div class="card">
+      <label style="display:flex;gap:12px;align-items:flex-start"><input type="checkbox" id="lr" ${s.location_required ? 'checked' : ''} style="width:22px;height:22px;flex:none;margin-top:2px">
+        <span><b>Girişte konum iste</b><br><span class="muted small">Girişte konum paylaşılması ya da yerin elle seçilmesi gerekir. Kayıtları "Giriş kayıtları"nda görürsünüz.</span></span></label>
+    </div>
+    <button class="btn" id="ss">Kaydet</button>`, { back: true });
+  document.getElementById('ss').onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      await rpc('admin_set_security_settings', { p_device_approval: document.getElementById('da').checked, p_location_required: document.getElementById('lr').checked });
+      document.getElementById('sm').innerHTML = '<div class="ok">Güvenlik ayarları kaydedildi.</div>';
+    } catch (err) { document.getElementById('sm').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    finally { e.target.disabled = false; }
+  };
 }
 
 // ------------------------------------------------------------------ Başlangıç
